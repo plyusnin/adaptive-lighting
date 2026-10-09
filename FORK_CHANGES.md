@@ -7,23 +7,28 @@
 
 ## Текущее состояние
 
-- **Ветка форка:** `warm-on-low`
+- **Ветка форка:** `warm-on-low`; merge подготовлен в изолированной ветке
+  `sync/upstream-2026-10-10`, созданной из `warm-on-low` @ `2764b69`.
 - **Remotes:**
   - `origin` → https://github.com/plyusnin/adaptive-lighting
   - `upstream` → https://github.com/basnijholt/adaptive-lighting
-- Ветка **смержена с `upstream/main`** (merge-коммит «Merge upstream/main: adopt
-  enum-based individual manual control (#1356)»).
+- **Базовый upstream-коммит:** `283fec08ae7d34901d13c32e91fb001f92395fe7`
+  (`upstream/main` = `upstream/master`, v1.32.0 + пост-релизные исправления),
+  влит обычным merge-коммитом с сохранением истории (см. «История мержей»).
 
-После мержа форк отличается от upstream **двумя функциональными фичами**
-(`warm-on-low` и разгорание из нуля в `adaptive_lighting.apply`), одним багфиксом
-(`adaptive_lighting.apply` и transition) плюс несколькими вспомогательными
-файлами. Команда для актуального списка отличий:
+Форк отличается от upstream **двумя функциональными фичами** (`warm-on-low` с
+немедленной реакцией на физическое диммирование и разгорание из нуля в
+`adaptive_lighting.apply`), одним багфиксом (`adaptive_lighting.apply` и
+transition) плюс несколькими вспомогательными файлами. Код —
+[`switch.py`](custom_components/adaptive_lighting/switch.py) и две константы в
+[`const.py`](custom_components/adaptive_lighting/const.py). Команда для
+актуального списка отличий:
 
 ```powershell
 git diff upstream/main HEAD -- custom_components/adaptive_lighting/switch.py
 ```
 
-## Единственная уникальная фича: warm-on-low
+## Фича: warm-on-low
 
 Цветовая температура делается **теплее при низкой яркости** (имитация диммирования
 ламп накаливания). В upstream этого нет. Весь код — в
@@ -45,9 +50,15 @@ git diff upstream/main HEAD -- custom_components/adaptive_lighting/switch.py
    выставляется (`brightness_override is None` в условии), чтобы не перезаписать
    запрошенную пользователем яркость; цвет подбирается под неё.
 5. **Извлечение `brightness_override` в перехватчике `turn_on`**
-   (`_service_interceptor_turn_on_single_light_handler`): из
+   (`_service_interceptor_turn_on_single_light_handler` →
+   `AdaptiveLightingManager._turn_on_brightness_override`): из
    `ATTR_BRIGHTNESS` / `ATTR_BRIGHTNESS_PCT` / `ATTR_BRIGHTNESS_STEP` /
-   `ATTR_BRIGHTNESS_STEP_PCT` (последние два — относительно текущего состояния).
+   `ATTR_BRIGHTNESS_STEP_PCT` (последние два — относительно текущего состояния
+   конкретной лампы). Override вычисляется **для каждой лампы** вызова и
+   передаётся и в первую (общую) команду, и в per-member follow-up команды,
+   которые upstream с v1.32 готовит отдельно для каждой лампы
+   `multi_light_intercept` (`already_applied`). Иначе follow-up второй и
+   последующих ламп снова отправлял бы адаптивную яркость поверх запрошенной.
 6. **Импорты:** `ATTR_BRIGHTNESS_PCT/STEP/STEP_PCT` из `homeassistant.components.light`
    и `BRIGHTNESS_ATTRS` из `.adaptation_utils`.
 7. **Немедленная реакция на ручное диммирование** — новый метод
@@ -58,15 +69,62 @@ git diff upstream/main HEAD -- custom_components/adaptive_lighting/switch.py
    `light.turn_on` и не перехватываются. При внешнем изменении яркости она помечается
    manual (`LightControlAttributes.BRIGHTNESS`), и, если цвет ещё адаптируется, цвет
    немедленно переадаптируется под новую яркость (`force=True, transition=0`).
-   Изменение яркости считается относительно **baseline** (последняя яркость, которую
-   выставил сам AL, из `last_service_data`) — чтобы плавное диммирование мелкими
-   шагами накапливалось и пересекало порог. Одновременное изменение цвета при
-   изменении яркости трактуется как побочный эффект диммирования (не ручной
-   контроль цвета), иначе цвет «замораживался» бы. Защиты: `is_our_context`,
-   grace-period 5с после включения, распознавание отложенного репорта нашей
-   адаптации (сравнение с `last_service_data`). **Требует** `take_over_control`
-   (событийный обработчик; `detect_non_ha_changes` НЕ требуется — он про
-   опрос-детекцию).
+   Одновременное изменение цвета при изменении яркости трактуется как побочный
+   эффект диммирования (не ручной контроль цвета), иначе цвет «замораживался» бы.
+   Изменение цвета без изменения яркости — ручной контроль цвета (яркость при
+   этом остаётся ручной и не перезаписывается). Защиты: `is_our_context`, идущий
+   transition-таймер нашей адаптации (промежуточные репорты лампы), grace-period
+   5с после включения. **Требует** `take_over_control` (событийный обработчик;
+   `detect_non_ha_changes` НЕ требуется — он про опрос-детекцию).
+
+   **Baseline — по каждой оси отдельно** (`_on_to_on_changed_attributes`), по тем
+   же правилам, что и upstream-опрос `significant_change`, и тем же сравнением
+   `_attributes_have_changed` (пороги `BRIGHTNESS_CHANGE`/`COLOR_TEMP_CHANGE`/RGB):
+   - ось под ручным контролем → репортнутое состояние, которое этот ручной
+     контроль установило/обновило (`last_manual_control_state[light][axis]`);
+   - адаптируемая ось → то, что AL последним скомандовал (`last_service_data`);
+   - если нет ни того, ни другого → предыдущий репорт (`old_state`).
+
+   Отмеченное ручное изменение записывается через
+   `mark_physical_manual_control` (`update_manual_control_state` +
+   `add_manual_control_attributes` + событие `manual_control`), поэтому:
+   мелкие шаги диммера накапливаются относительно baseline и пересекают порог;
+   репорт, не изменивший ничего значимо (джиттер вокруг ручного уровня), **не**
+   продлевает ручной контроль, **не** перезапускает auto-reset таймер и ничего не
+   адаптирует; возврат диммером с ручных 80 обратно к 200 распознаётся (раньше
+   сравнивался с командой AL ≈200 и терялся); и опрос `detect_non_ha_changes` не
+   «переоткрывает» то же ручное состояние на каждом цикле (upstream #1561).
+   Обработчик ищет владельцев лампы `_switches_with_lights(...,
+   expand_light_groups=False)`, как и остальные обработчики событий upstream;
+   ручной контроль, baseline и таймер — общие для профилей, делящих лампу,
+   событие `manual_control` получает каждый включённый профиль-владелец.
+
+   **Диммирование через `light.turn_on` уже горящей лампы** (например,
+   `brightness_step` из автоматизации) upstream сам помечает как ручную яркость и
+   записывает её репорт как baseline (`pending_manual_control_state`). Обработчик
+   получает эти «только что установленные» оси (`established_manual_control` из
+   `state_changed_event_listener`) и не помечает их повторно (нет второго события
+   и продления таймера), но цвет переадаптирует сразу — как и до мержа.
+
+   **Осознанное отличие от upstream (`take_over_control_mode: pause_all`).**
+   Немедленная переадаптация цвета проверяет только `adapt_color` и то, что цвет
+   не помечен ручным, — как и до мержа. В `pause_all` следующий цикл цвет уже не
+   трогает, но реакция на само диммирование цвет подстраивает. Upstream-тест
+   `test_detect_non_ha_changes_with_separate_turn_on_commands[bare-turn-on-pause-all-intercept]`
+   ожидает это поведение форка (см. «История мержей»). Если нужна строгая
+   семантика `pause_all`, условие надо заменить на
+   `COLOR in get_adaption_control_attributes(switch, light)`.
+
+Тесты (`tests/test_switch.py`): `test_physical_dimming_compares_with_the_manual_baseline`
+(джиттер вокруг ручного уровня ничего не продлевает и не адаптирует; изменение
+только цвета на ручном уровне → ручной цвет, яркость и цвет не перезаписываются;
+возврат 80 → 200 распознаётся), `test_physical_dimming_back_up_readapts_color`
+(сопутствующий дрейф цвета не замораживает цвет, цвет следует за 80 и 200),
+`test_physical_dimming_of_a_light_shared_by_profiles` (общий baseline и таймер,
+событие каждому профилю), `test_tracked_dimming_of_an_on_light_readapts_color`,
+`test_multi_light_intercept_keeps_requested_brightness` (override для каждой
+лампы, в т.ч. в split follow-up), а также upstream-тесты с пересчитанными под
+warm-on-low ожиданиями.
 
 Как работает с ручным контролем upstream: когда яркость под ручным контролем, а цвет
 адаптируется (`LightControlAttributes.COLOR`), на следующем цикле адаптации
@@ -74,6 +132,12 @@ git diff upstream/main HEAD -- custom_components/adaptive_lighting/switch.py
 Метод из п.7 делает это **мгновенно**, не дожидаясь цикла.
 
 ## Багфикс: `adaptive_lighting.apply` и transition
+
+> С upstream v1.32 сервис — модульная функция `handle_apply_service(hass, call)`,
+> регистрируемая в `__init__.async_setup` (а не замыкание `handle_apply` в
+> `async_setup_entry`), и `transition` у сервиса больше не имеет значения по
+> умолчанию: без него каждый switch использует свой `initial_transition`. Ниже
+> `handle_apply` = `handle_apply_service`.
 
 `handle_apply` при `turn_on_lights: true` включает погашенную лампу напрямую через
 `_adapt_light`, но (в upstream) не регистрирует эту адаптацию как **проактивную**.
@@ -159,7 +223,9 @@ KAJPLATS вспыхивает на прежнем уровне и уже отт�
 
 - `turn_on_lights: true` — иначе `off_lights` пуст и лампа вообще не трогается;
 - `transition > 0` — без transition разгорать нечего, включение на 1 % дало бы
-  только лишнюю вспышку;
+  только лишнюю вспышку. Transition берётся per switch (явный из вызова или
+  `initial_transition` switch'а), поэтому общая для нескольких switch'ей лампа
+  разгорается, только если у **всех** её адаптаций transition > 0;
 - `adapt_brightness: true` — иначе адаптация не выставит яркость и лампа так и
   осталась бы на 1 %;
 - лампа поддерживает и `brightness`, и `transition` (проверка по
@@ -202,6 +268,19 @@ KAJPLATS вспыхивает на прежнем уровне и уже отт�
 перед этим `reset(reset_manual_control=False)` его очищает, а следом адаптация
 записывает реальную цель. Промежуток закрыт окном `off_to_on_event`.
 
+**Актуальность ламп между шагами.** Разгорание и адаптации выполняются по
+очереди, с `await` между лампами, а снимок «выключенных/включённых» ламп сделан
+в начале вызова. Если лампу A выключили (сервисом, физически, `toggle`), она стала
+`unavailable`/пропала или перестала отслеживаться (`manager.lights`), пока
+разгоралась лампа B, — её отложенная адаптация с `force=True` включила бы её
+снова. Поэтому перед разгоранием и перед адаптацией каждой лампы проверяется
+`turned_off_since_snapshot`: не изменились ли с начала вызова
+`manager.turn_off_event`/`manager.on_to_off_event` лампы, доступна ли она, и
+горит ли лампа, которая на момент снимка горела или отчиталась `on` после
+разгорания. Такая лампа пропускается (контекст разгорания снимается). Без
+фиксированных задержек; лампа, которая просто не отчиталась `on` за
+`FADE_IN_STATE_TIMEOUT`, по-прежнему адаптируется (адаптация и есть включение).
+
 **Ошибки локализованы по лампам.** Если `light.turn_on` разгорания упал или лампа
 не отчиталась за `FADE_IN_STATE_TIMEOUT`, контекст снимается
 (`clear_proactively_adapting`), пишется предупреждение, и лампа адаптируется
@@ -216,7 +295,10 @@ KAJPLATS вспыхивает на прежнем уровне и уже отт�
 `on`; при этом ни события `manual_control`, ни пометок ручного управления —
 проверяется с включёнными `intercept` и `take_over_control`),
 `test_apply_does_not_fade_in_when_there_is_nothing_to_fade` (`transition: 0` и
-`adapt_brightness: false`). Существующие `test_apply_turn_on_keeps_requested_transition`
+`adapt_brightness: false`), `test_apply_respects_a_turn_off_during_the_fade_in`
+(A выключили, пока B ещё не отчиталась `on`: A больше не включается, B
+разгорается штатно), `test_apply_adapts_a_light_whose_fade_in_does_not_report`
+(таймаут разгорания → лампа всё равно включается адаптацией). Существующие `test_apply_turn_on_keeps_requested_transition`
 и `test_apply_two_switches_sharing_an_off_light` обновлены на новую
 последовательность команд.
 
@@ -225,6 +307,88 @@ KAJPLATS вспыхивает на прежнем уровне и уже отт�
 - **`.github/copilot-instructions.md`** — инструкции для AI-ассистентов.
 - **`adaptive-lighting.code-workspace`** — VS Code workspace.
 - **`FORK_CHANGES.md`** — этот файл.
+
+## История мержей
+
+### 2026-10-10: upstream `283fec08` (v1.32.0 + пост-релиз) → `sync/upstream-2026-10-10`
+
+Merge-base был `4a87b5e`; влиты 108 upstream-коммитов. Заметное из upstream:
+сервисы `apply`/`set_manual_control`/`change_switch_settings` регистрируются в
+`async_setup` (`ServiceValidationError` вместо `ValueError`), `apply` без
+`transition` берёт `initial_transition` каждого профиля; опции
+`expand_light_groups`, `manual_control_on_external_turn_on`,
+`reset_manual_control_on_sleep_mode_change`; per-member follow-up команды
+`multi_light_intercept` (`already_applied`, общий `sleep_time`); per-axis
+baseline ручного контроля (`last/pending_manual_control_state`) и таймеры
+auto-reset, которые не продлеваются нашими адаптациями; отслеживание ручных
+изменений в общих профилях; отмена таймеров/задач при выгрузке профиля или
+удалении лампы; `has_entity_name`; diagnostics; blueprints; разнесение
+периодических обновлений; учёт квантования в `skip_redundant_commands`;
+полярная ночь. После v1.32.0: отслеживание смешанных целей `light.turn_off`
+(#1584), отмена ожидающих адаптаций при удалении лампы/профиля (#1587),
+`TypeError` при строковом `transition` в `light.turn_off` (#1589), пропавшее
+событие `solar_midnight` (#1599/#1609), плейсхолдеры переводов (#1600),
+идемпотентный `scripts/setup-symlinks`, `.dockerignore`, CI/доки.
+
+Конфликты и решения:
+
+- `switch.py`, импорты — объединены (`HomeAssistantError` + `ServiceValidationError`,
+  `service`); `voluptuous` возвращён для `vol.Invalid` в разгорании.
+- `switch.py`, `handle_apply` — upstream вынес сервис в модульную
+  `handle_apply_service` и удалил замыкания из `async_setup_entry`; логика форка
+  (снимок, reset, разгорание, проактивные контексты) перенесена в неё поверх
+  `_resolve_lights` и per-switch `transition`.
+- `switch.py`, `prepare_adaptation_data` — оба параметра (`already_applied`,
+  затем `brightness_override`).
+- `switch.py`, перехватчик — `brightness_override` + upstream-контекст; override
+  вычисляется для каждой лампы **до** того, как первая команда дописывается в
+  params вызова (иначе в split-режиме адаптивная яркость принималась за
+  запрошенную).
+- `tests/test_switch.py` — импорты объединены; тесты форка и upstream
+  `test_apply_service_uses_each_switch_transition` сохранены оба.
+
+Сведено по смыслу без текстового конфликта: `_respond_to_on_to_on_event`
+переведён на upstream-baseline ручного контроля, общие профили и
+`expand_light_groups=False`; HA-диммирование горящей лампы (см. выше);
+`apply` проверяет актуальность ламп между шагами.
+
+Ожидания upstream-тестов, изменённые под поведение форка (не ослаблены —
+пересчитаны точно; `_reported_kelvin` учитывает, что template-лампы HA 2025.9
+хранят целые mired):
+
+- warm-on-low цвет вместо «чистой» цели: `test_multi_light_intercept_adapts_every_member`,
+  `test_multi_light_split_with_brightness_only_member`,
+  `test_multi_light_split_cancels_only_member_turned_off`,
+  `test_detect_non_ha_changes_with_separate_turn_on_commands`,
+  `test_minimum_manual_control_lifecycle`,
+  `test_hue_script_applies_current_values_to_fresh_profile_targets`,
+  `test_rgb_bedtime_script_applies_stage_then_restores_configuration`;
+- запрошенная в перехваченном `turn_on` яркость сохраняется (вместо адаптивной):
+  `test_intercept_replaces_all_mixed_target_selectors`,
+  `test_manual_control_on_external_turn_on_allows_tracked_service_call[True]`;
+- `test_change_switch_settings_requires_entity_target` (`test_init.py`) —
+  regex принимает и формулировку валидатора HA 2026.10 (`probatio`); падает и
+  на чистом upstream с HA 2026.10.
+
+Проверено полным CI-эквивалентным прогоном (`-X dev`, timeout 9 с,
+line/branch coverage) в изолированных окружениях:
+
+- HA 2026.10.0 / Python 3.14.7: **507 passed**, coverage **91.28% строк / 84.15% ветвей**.
+- HA 2025.9.4 / Python 3.13.13 (минимум CI-матрицы): **507 passed**,
+  coverage **91.56% строк / 84.03% ветвей**.
+- Пороги upstream CI (89% строк / 80% ветвей) выполнены в обоих окружениях.
+- `ruff`, `black --check`, `git diff --check` — пройдены.
+
+Тест `test_auto_reset_manual_control` использовал реальный таймер 0.1 с:
+под coverage/debug обслуживание вызова могло занять дольше самого таймера,
+так что проверка «ещё не сбросился» выполнялась уже после корректного сброса.
+В тесте бюджет увеличен до 1 с; три интервала по 0.4 с каждый короче таймера,
+но вместе превышают исходный deadline, сохраняя проверку продления. Ожидания
+истечения — 1.2 с. Все проверки флагов и немедленной переадаптации сохранены;
+производственный код таймера и настройки интеграции не менялись.
+
+Home Assistant дома не обновлялся и не перезапускался; физических тестов ламп
+не выполнялось. Обновление GitHub-ветки отдельно от установки интеграции.
 
 ## История: что было до мержа (контекст)
 
@@ -244,29 +408,54 @@ git fetch upstream
 git merge upstream/main
 ```
 
-Конфликты возможны **только в `switch.py`**, в местах врезки warm-on-low:
+Не делать `-X ours`/`-X theirs` по `switch.py`: upstream активно переписывает
+ручной контроль, таймеры, shared-профили, sleep и split-команды, поэтому места
+врезки нужно сводить по смыслу и проверять даже то, что смержилось без
+конфликта. Места врезки форка в `switch.py`:
 
-1. **`prepare_adaptation_data`** — сигнатура (доп. параметр `brightness_override`) и
-   блок расчёта `color_temp_kelvin` (интерполяция перед `clamp`).
+1. **`prepare_adaptation_data`** — сигнатура (доп. параметр `brightness_override`
+   *после* upstream-параметров, сейчас после `already_applied`) и блок расчёта
+   `color_temp_kelvin` (интерполяция перед `clamp`); `# noqa: PLR0912`.
 2. **Условие установки яркости** — `... and brightness_override is None`.
-3. **`_service_interceptor_turn_on_single_light_handler`** — извлечение
-   `brightness_override` и передача его в `prepare_adaptation_data`.
-4. **Импорты** — `ATTR_BRIGHTNESS_*`, `BRIGHTNESS_ATTRS`.
-5. **`state_changed_event_listener`** — ветка `elif old_on and new_on:` и новый
-   метод `_respond_to_on_to_on_event` (немедленная реакция на ручное диммирование).
-   Зависит от upstream-API: `add_manual_control_attributes`,
-   `get_manual_control_attributes`, `fire_manual_control_event`,
-   `LightControlAttributes`, `_adapt_light(adapt_brightness=, adapt_color=)`.
-6. **`handle_apply`** — двухфазная схема (сбор работы + снимок выключенных ламп,
-   затем `clear_proactively_adapting`/`reset` и регистрация проактивных контекстов).
-   Зависит от upstream-API: `set_proactively_adapting`, `clear_proactively_adapting`.
+3. **`_service_interceptor_turn_on_single_light_handler`** — override через
+   `_turn_on_brightness_override(params, entity_id)` для первой лампы **и** для
+   каждого per-member `prepare_adaptation_data(..., already_applied=...)`.
+4. **Импорты** — `ATTR_BRIGHTNESS_PCT/STEP`, `BRIGHTNESS_ATTRS`,
+   `HomeAssistantError`, `STATE_UNAVAILABLE`, `voluptuous as vol`,
+   `FADE_IN_*` из `const.py`.
+5. **`state_changed_event_listener`** — ветка `elif old_on and new_on:`, методы
+   `_respond_to_on_to_on_event`, `_on_to_on_changed_attributes`,
+   `mark_physical_manual_control`. Зависит от upstream-API:
+   `last_manual_control_state`, `update_manual_control_state`,
+   `add_manual_control_attributes`, `get_manual_control_attributes`,
+   `fire_manual_control_event`, `_attributes_have_changed`,
+   `_switches_with_lights(expand_light_groups=False)`, `transition_timers`,
+   `off_to_on_event`, `_adapt_light(adapt_brightness=, adapt_color=)`.
+   **Правило baseline:** если upstream меняет, с чем `significant_change`
+   сравнивает ручное состояние, то же правило должно действовать в
+   `_on_to_on_changed_attributes`; иначе джиттер будет продлевать ручной контроль
+   или реальные изменения будут теряться.
+6. **`handle_apply_service`** + `_async_fade_in_from_zero` + `_turn_off_markers` —
+   сбор работы и снимок выключенных ламп, `clear_proactively_adapting`/`reset`,
+   разгорание, проверка `turned_off_since_snapshot`, регистрация проактивных
+   контекстов. Зависит от upstream-API: `_resolve_lights`,
+   `set_proactively_adapting`, `clear_proactively_adapting`, `turn_off_event`,
+   `on_to_off_event`, `manager.lights`, `initial_transition`.
 
-Если upstream сильно переработает `prepare_adaptation_data`, перехватчик или
-`state_changed_event_listener` — перенести эти врезки заново (они изолированы;
-п.5 — единственная, что завязана на upstream-структуру manual_control).
+В тестах `tests/test_switch.py` форк добавляет свои тесты (apply/разгорание,
+физическое диммирование, multi-light override) и в нескольких upstream-тестах
+ожидания цветовой температуры пересчитаны под warm-on-low (см. «История мержей»).
+При конфликтах в тестах — сохранять обе стороны.
 
 > ⚠️ Каталог `core/` — отдельный checkout Home Assistant Core (в `.gitignore` upstream),
 > к форку отношения не имеет.
+
+Тесты запускаются как в upstream CI (`.github/workflows/pytest.yaml`): checkout
+HA core нужной версии в `core/`, `scripts/setup-dependencies`,
+`scripts/setup-symlinks`, затем из `core/`:
+`python -X dev -m pytest --timeout=9 tests/components/adaptive_lighting`.
+Проверять как минимум версию HA, которая реально запущена, и минимальную из
+CI-матрицы. Линт: `ruff` и `black` версий из `.pre-commit-config.yaml`.
 
 ## Полезные команды
 
