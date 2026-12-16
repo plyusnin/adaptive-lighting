@@ -7,20 +7,20 @@
 
 ## Текущее состояние
 
-- **Ветка форка:** `warm-on-low`; merge подготовлен в изолированной ветке
-  `sync/upstream-2026-10-10`, созданной из `warm-on-low` @ `2764b69`.
+- **Ветка форка:** `warm-on-low`. Предыдущая опубликованная версия: `b2e3d1e`.
 - **Remotes:**
   - `origin` → https://github.com/plyusnin/adaptive-lighting
   - `upstream` → https://github.com/basnijholt/adaptive-lighting
-- **Базовый upstream-коммит:** `283fec08ae7d34901d13c32e91fb001f92395fe7`
-  (`upstream/main` = `upstream/master`, v1.32.0 + пост-релизные исправления),
-  влит обычным merge-коммитом с сохранением истории (см. «История мержей»).
+- **Базовый upstream-коммит:** `5d71b09926f9dbb441a023b3db235648f7455b3d`
+  (`upstream/main`, v1.35.1 + 18 коммитов). Слияние без переписывания истории.
+- **Home Assistant:** HACS требует 2026.1.0 или новее.
 
 Форк отличается от upstream **двумя функциональными фичами** (`warm-on-low` с
-немедленной реакцией на физическое диммирование и разгорание из нуля в
+немедленной реакцией на физическое диммирование и команды HA и разгорание из нуля в
 `adaptive_lighting.apply`), одним багфиксом (`adaptive_lighting.apply` и
 transition) плюс несколькими вспомогательными файлами. Код —
-[`switch.py`](custom_components/adaptive_lighting/switch.py) и две константы в
+[`switch.py`](custom_components/adaptive_lighting/switch.py) и обработчик после успешного вызова в
+[`hass_utils.py`](custom_components/adaptive_lighting/hass_utils.py), две константы в
 [`const.py`](custom_components/adaptive_lighting/const.py). Команда для
 актуального списка отличий:
 
@@ -31,8 +31,8 @@ git diff upstream/main HEAD -- custom_components/adaptive_lighting/switch.py
 ## Фича: warm-on-low
 
 Цветовая температура делается **теплее при низкой яркости** (имитация диммирования
-ламп накаливания). В upstream этого нет. Весь код — в
-[`switch.py`](custom_components/adaptive_lighting/switch.py), ~190 строк, точечно.
+ламп накаливания). В upstream этого нет. Для ламп с native Kelvin расчёт выполняет `_color_adaptation_target`.
+Обычная RGB-цель и новый режим Planckian XY остаются как в upstream.
 
 Что добавлено:
 
@@ -99,21 +99,17 @@ git diff upstream/main HEAD -- custom_components/adaptive_lighting/switch.py
    ручной контроль, baseline и таймер — общие для профилей, делящих лампу,
    событие `manual_control` получает каждый включённый профиль-владелец.
 
-   **Диммирование через `light.turn_on` уже горящей лампы** (например,
-   `brightness_step` из автоматизации) upstream сам помечает как ручную яркость и
-   записывает её репорт как baseline (`pending_manual_control_state`). Обработчик
-   получает эти «только что установленные» оси (`established_manual_control` из
-   `state_changed_event_listener`) и не помечает их повторно (нет второго события
-   и продления таймера), но цвет переадаптирует сразу — как и до мержа.
-
-   **Осознанное отличие от upstream (`take_over_control_mode: pause_all`).**
-   Немедленная переадаптация цвета проверяет только `adapt_color` и то, что цвет
-   не помечен ручным, — как и до мержа. В `pause_all` следующий цикл цвет уже не
-   трогает, но реакция на само диммирование цвет подстраивает. Upstream-тест
-   `test_detect_non_ha_changes_with_separate_turn_on_commands[bare-turn-on-pause-all-intercept]`
-   ожидает это поведение форка (см. «История мержей»). Если нужна строгая
-   семантика `pause_all`, условие надо заменить на
-   `COLOR in get_adaption_control_attributes(switch, light)`.
+8. **Диммирование через `light.turn_on` уже горящей лампы** идёт отдельным путём.
+   `_track_dim_intents` запоминает запрошенную яркость до вызова драйвера. После
+   успешной команды `_adapt_color_to_dim_intents` отправляет только цвет с тем же
+   переходом, не дожидаясь отчёта устройства. Поэтому даже мелкие шаги ползунка
+   работают сразу. При `pause_all` ручная яркость останавливает и адаптацию цвета.
+   Явный цвет, профиль, белый режим и эффекты не считаются простым диммированием.
+   Новая команда отменяет устаревшую коррекцию, даже при повторном использовании
+   одного контекста. Для общей лампы нужен единственный активный владелец.
+   Проверка прав и выбор целей `all` для пользователей остаются за HA: безусловно
+   перечислять все лампы разрешено только для системного вызова без user_id.
+   Тесты: `tests/test_instant_warm.py` и тестовые лампы `tests/fakes.py`.
 
 Тесты (`tests/test_switch.py`): `test_physical_dimming_compares_with_the_manual_baseline`
 (джиттер вокруг ручного уровня ничего не продлевает и не адаптирует; изменение
@@ -149,7 +145,7 @@ warm-on-low ожиданиями.
 
 1. Сначала собираются все пары «switch → лампа» и запоминаются лампы, которые
    **на момент вызова были выключены** (`is_on` проверяется один раз, до адаптаций).
-2. Для каждой такой лампы **один раз** вызываются `clear_proactively_adapting` и
+2. Для каждой такой лампы **один раз** вызываются `clear_proactively_adapting_for_light` и
    `reset(reset_manual_control=False)` — **до** любых новых регистраций, иначе
    второй switch, владеющий той же лампой, стёр бы контекст, только что
    зарегистрированный первым.
@@ -187,7 +183,7 @@ switch-владелец, не переданный в вызов, лампу н�
 безвредно: id контекстов уникальны, поэтому «повиснувшая» запись никогда не
 совпадёт с чужим событием, а число таких записей на лампу ограничено числом
 switch'ей — каждый следующий вызов (и перехваченный `light.turn_on`) начинается
-с `clear_proactively_adapting`. Чистить запись по факту «лампа всё ещё выключена»
+с `clear_proactively_adapting_for_light`. Чистить запись по факту «лампа всё ещё выключена»
 нельзя: адаптация асинхронная, и это вернуло бы исходную гонку. В пути перехвата
 ровно то же поведение.
 
@@ -283,7 +279,7 @@ KAJPLATS вспыхивает на прежнем уровне и уже отт�
 
 **Ошибки локализованы по лампам.** Если `light.turn_on` разгорания упал или лампа
 не отчиталась за `FADE_IN_STATE_TIMEOUT`, контекст снимается
-(`clear_proactively_adapting`), пишется предупреждение, и лампа адаптируется
+(`clear_proactively_adapting_for_light`), пишется предупреждение, и лампа адаптируется
 обычным образом (просто без разгорания). Остальные лампы вызова не затрагиваются.
 
 Тесты: `test_apply_fades_in_off_light_from_zero` (две команды —
@@ -309,6 +305,28 @@ KAJPLATS вспыхивает на прежнем уровне и уже отт�
 - **`FORK_CHANGES.md`** — этот файл.
 
 ## История мержей
+
+### 2026-12-16: upstream `5d71b09` (v1.35.1 + 18 коммитов) → `warm-on-low`
+
+Сохранена история `b2e3d1e`, добавлены 87 коммитов upstream. Поправка яркости
+перенесена в расчёт цели для конкретной лампы до ограничения диапазоном Kelvin.
+При переключении нескольких профилей сохраняется запрошенная яркость, а шаг
+из выключенного состояния считается от нуля. Из ранее локальной версии перенесена
+немедленная коррекция цвета после команды HA и её тесты. Для физического диммера
+сначала сравниваются состояния всех профилей и только потом обновляется общий
+baseline. В отличие от явной команды HA физическое диммирование с `pause_all`
+сохраняет разовую коррекцию перед паузой. Отчёт яркости в процессе выключения
+не считается физическим диммированием.
+
+Полный pytest с покрытием (строки / ветви):
+
+- HA 2026.12.2: 1333 passed, 1 skipped; 93.01% / 88.26%.
+- HA 2026.1.3: 1317 passed, 17 skipped; 93.16% / 88.26%.
+
+На обеих версиях отдельно пройден пропущенный тест документации с Zensical
+0.0.15. Оставшиеся 16 сценариев `target.exclude` требуют HA 2026.11+ и проверены
+на 2026.12.2. Ruff, Black и `git diff --check` пройдены. Физические лампы не
+задействованы; публикация ветки не устанавливает интеграцию в домашний HA.
 
 ### 2026-10-10: upstream `283fec08` (v1.32.0 + пост-релиз) → `sync/upstream-2026-10-10`
 
@@ -415,11 +433,12 @@ git merge upstream/main
 
 1. **`prepare_adaptation_data`** — сигнатура (доп. параметр `brightness_override`
    *после* upstream-параметров, сейчас после `already_applied`) и блок расчёта
-   `color_temp_kelvin` (интерполяция перед `clamp`); `# noqa: PLR0912`.
+   `color_temp_kelvin` в `_color_adaptation_target` (интерполяция перед ограничением).
 2. **Условие установки яркости** — `... and brightness_override is None`.
 3. **`_service_interceptor_turn_on_single_light_handler`** — override через
    `_turn_on_brightness_override(params, entity_id)` для первой лампы **и** для
    каждого per-member `prepare_adaptation_data(..., already_applied=...)`.
+   Не забыть `_record_intercepted_adaptations` при разделении команд RGB/XY.
 4. **Импорты** — `ATTR_BRIGHTNESS_PCT/STEP`, `BRIGHTNESS_ATTRS`,
    `HomeAssistantError`, `STATE_UNAVAILABLE`, `voluptuous as vol`,
    `FADE_IN_*` из `const.py`.
@@ -436,11 +455,15 @@ git merge upstream/main
    `_on_to_on_changed_attributes`; иначе джиттер будет продлевать ручной контроль
    или реальные изменения будут теряться.
 6. **`handle_apply_service`** + `_async_fade_in_from_zero` + `_turn_off_markers` —
-   сбор работы и снимок выключенных ламп, `clear_proactively_adapting`/`reset`,
+   сбор работы и снимок выключенных ламп, `clear_proactively_adapting_for_light`/`reset`,
    разгорание, проверка `turned_off_since_snapshot`, регистрация проактивных
    контекстов. Зависит от upstream-API: `_resolve_lights`,
-   `set_proactively_adapting`, `clear_proactively_adapting`, `turn_off_event`,
+   `set_proactively_adapting`, `clear_proactively_adapting_for_light`, `turn_off_event`,
    `on_to_off_event`, `manager.lights`, `initial_transition`.
+
+7. **`hass_utils.setup_service_call_interceptor`** — после успешного завершения
+   драйверов вызывать `after_func`; в `switch.py` сохранять `_track_dim_intents`,
+   `_adapt_color_to_dim_intents` и проверку актуальности перед отправкой.
 
 В тестах `tests/test_switch.py` форк добавляет свои тесты (apply/разгорание,
 физическое диммирование, multi-light override) и в нескольких upstream-тестах
