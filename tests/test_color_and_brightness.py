@@ -1,6 +1,7 @@
 import dataclasses
 import datetime as dt
 import zoneinfo
+from pathlib import Path
 
 import astral.sun
 import pytest
@@ -691,6 +692,172 @@ def test_color_temp_mode_adapt_until_sleep_at_night(tzinfo_and_location):
         when = sunset + dt.timedelta(hours=hours)
         assert _ct(linear, when) == _ct(default, when)
         assert _ct(linear, when) < 2700
+
+
+def _sunset_settings(timezone="Europe/Amsterdam", lat=52.379189, lon=4.899431, **kw):
+    """Sunset mode in Amsterdam, with a virtual sunset no earlier than 17:00."""
+    location = Location(LocationInfo("n", "r", timezone, lat, lon))
+    settings = _make_color_settings(
+        zoneinfo.ZoneInfo(timezone),
+        location,
+        color_temp_mode="sunset",
+    )
+    return dataclasses.replace(settings, min_sunset_time=dt.time(17), **kw)
+
+
+def _local(settings, *args):
+    return dt.datetime(*args, tzinfo=settings.timezone)
+
+
+def test_color_temp_mode_sunset_ramps_from_real_sunset_until_23():
+    """Max Kelvin until the astronomical sunset + 30 min, then linear to min at 23:00."""
+    settings = _sunset_settings()
+    sunset = astral.sun.sunset(settings.astral_observer, dt.date(2026, 12, 23))
+    start = sunset + dt.timedelta(minutes=30)
+    end = _local(settings, 2026, 12, 23, 23)
+    assert start < _local(settings, 2026, 12, 23, 17)  # virtual sunset is ignored
+    assert _ct(settings, start - dt.timedelta(minutes=1)) == 6500
+    assert _ct(settings, start) == 6500
+    assert _ct(settings, start + (end - start) / 2) == 4600
+    assert _ct(settings, end) == 2700
+    assert _ct(settings, end + dt.timedelta(hours=2)) == 2700
+
+
+def test_color_temp_mode_sunset_keeps_brightness_sleep_and_intensity():
+    """Only the adaptive color changes; brightness keeps the virtual sunset."""
+    settings = _sunset_settings()
+    default = dataclasses.replace(settings, color_temp_mode="default")
+    day = _local(settings, 2026, 12, 23)
+    for minutes in range(0, 48 * 60, 13):
+        when = day + dt.timedelta(minutes=minutes)
+        ours = settings.brightness_and_color(when, is_sleep=False)
+        theirs = default.brightness_and_color(when, is_sleep=False)
+        assert ours["brightness_pct"] == theirs["brightness_pct"]
+        assert ours["sun_position"] == theirs["sun_position"]
+        assert settings.brightness_and_color(
+            when,
+            is_sleep=True,
+        ) == default.brightness_and_color(when, is_sleep=True)
+    # After the real sunset but before the 17:00 virtual one: still full brightness.
+    late_afternoon = _local(settings, 2026, 12, 23, 16, 50)
+    assert settings.brightness_pct(late_afternoon, is_sleep=False) == 100
+
+    evening = _local(settings, 2026, 12, 23, 19)
+    full = settings.brightness_and_color(evening, is_sleep=False)
+    half = dataclasses.replace(settings, intensity=50).brightness_and_color(
+        evening,
+        is_sleep=False,
+    )
+    sleep_ct = settings.sleep_color_temp
+    assert 2700 < full["color_temp_kelvin"] < 6500
+    assert half["color_temp_kelvin"] == round(
+        sleep_ct + (full["color_temp_kelvin"] - sleep_ct) / 2,
+    )
+
+
+def test_color_temp_mode_sunset_late_sunset_ramps_past_midnight():
+    """A sunset around 22:30 cools for 2 elapsed hours, until about 01:00."""
+    settings = _sunset_settings("Europe/Oslo", 59.91, 10.75)
+    sunset = astral.sun.sunset(settings.astral_observer, dt.date(2026, 7, 20))
+    local_sunset = sunset.astimezone(settings.timezone)
+    assert dt.time(22) <= local_sunset.time() < dt.time(23)
+    start = sunset + dt.timedelta(minutes=30)
+    end = start + dt.timedelta(hours=2)
+    assert end.astimezone(settings.timezone).date() == dt.date(2026, 7, 21)
+    assert _ct(settings, start) == 6500
+    assert _ct(settings, start + dt.timedelta(hours=1)) == 4600  # after midnight
+    assert _ct(settings, end) == 2700
+    assert _ct(settings, end + dt.timedelta(hours=1)) == 2700  # before sunrise
+
+
+def test_color_temp_mode_sunset_after_midnight_belongs_to_the_evening():
+    """A sunset just after midnight gets 2 hours, not a ramp until 23:00."""
+    settings = _sunset_settings("Atlantic/Reykjavik", 64.1466, -21.9426)
+    sunsets = [
+        astral.sun.sunset(settings.astral_observer, dt.date(2026, 6, day))
+        for day in (20, 21, 22)
+    ]
+    sunset = next(s for s in sunsets if s.astimezone(settings.timezone).hour == 0)
+    start = sunset + dt.timedelta(minutes=30)
+    assert _ct(settings, start) == 6500
+    assert _ct(settings, start + dt.timedelta(hours=1)) == 4600
+    assert _ct(settings, start + dt.timedelta(hours=2)) == 2700
+
+
+def _assert_continuous(settings, start, hours, max_step=100):
+    """Sample every elapsed minute; return the color temperatures seen."""
+    start = start.astimezone(dt.UTC)
+    values = [
+        _ct(settings, start + dt.timedelta(minutes=minute))
+        for minute in range(hours * 60)
+    ]
+    steps = [abs(b - a) for a, b in zip(values, values[1:], strict=False)]
+    assert max(steps) <= max_step
+    return values
+
+
+@pytest.mark.parametrize(
+    ("date", "polar_night"),
+    [(dt.date(2026, 12, 23), True), (dt.date(2026, 6, 21), False)],
+)
+def test_color_temp_mode_sunset_polar_fallback_has_no_jumps(date, polar_night):
+    """Polar night and midnight sun use the synthetic sunset without jumps."""
+    settings = _sunset_settings(
+        "Europe/Oslo",
+        69.6492,
+        18.9553,
+        color_temp_mode_time_dark=dt.timedelta(minutes=15),
+        color_temp_mode_time_light=dt.timedelta(hours=2),
+    )
+    with pytest.raises(ValueError):
+        astral.sun.sunset(settings.astral_observer, date)
+    values = _assert_continuous(settings, _local(settings, *date.timetuple()[:3]), 72)
+    if polar_night:
+        assert min(values) == 2700
+        assert max(values) > 4600
+    else:
+        assert max(values) == 6500
+        assert min(values) > 2700
+
+
+@pytest.mark.parametrize("date", [dt.date(2026, 3, 29), dt.date(2026, 10, 25)])
+def test_color_temp_mode_sunset_ends_at_local_23_on_dst_days(date):
+    """23:00 is wall-clock time on the days the clocks change."""
+    settings = _sunset_settings()
+    sunset = astral.sun.sunset(settings.astral_observer, date)
+    start = sunset + dt.timedelta(minutes=30)
+    end = _local(settings, date.year, date.month, date.day, 23)
+    assert _ct(settings, start) == 6500
+    assert _ct(settings, start + (end - start) / 2) == 4600
+    assert _ct(settings, end - dt.timedelta(minutes=5)) > 2700
+    assert _ct(settings, end) == 2700
+    _assert_continuous(settings, _local(settings, *date.timetuple()[:3]), 36)
+
+
+def test_color_temp_mode_sunset_morning_follows_the_sunrise_settings():
+    """The morning ramp uses the virtual sunrise and the color ramp durations."""
+    settings = _sunset_settings(
+        sunrise_time=dt.time(7),
+        color_temp_mode_time_dark=dt.timedelta(hours=1),
+        color_temp_mode_time_light=dt.timedelta(hours=1),
+    )
+    assert _ct(settings, _local(settings, 2026, 12, 24, 5, 59)) == 2700
+    assert _ct(settings, _local(settings, 2026, 12, 24, 6)) == 2700
+    assert _ct(settings, _local(settings, 2026, 12, 24, 7)) == 4600
+    assert _ct(settings, _local(settings, 2026, 12, 24, 8)) == 6500
+    assert _ct(settings, _local(settings, 2026, 12, 24, 13)) == 6500
+    _assert_continuous(settings, _local(settings, 2026, 12, 23), 48)
+
+
+def test_color_temp_mode_sunset_is_selectable():
+    """The option is offered by the options flow and the services."""
+    from homeassistant.components.adaptive_lighting import const
+
+    selectors = {key: value for key, _, value in const.VALIDATION_TUPLES}
+    assert "sunset" in selectors[const.CONF_COLOR_TEMP_MODE].config["options"]
+    services = (Path(const.__file__).parent / "services.yaml").read_text()
+    assert "          - tanh\n          - sunset\n" in services
+    assert "`sunset`" in const.DOCS[const.CONF_COLOR_TEMP_MODE]
 
 
 def _fixed_day_settings(color_temp_mode, dark, light, *, rgb=False):

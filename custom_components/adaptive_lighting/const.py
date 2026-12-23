@@ -241,7 +241,10 @@ DOCS[CONF_COLOR_TEMP_MODE] = (
     "Color temperature mode to use. `default` follows the sun's position (coldest only "
     "at solar noon); `linear` and `tanh` ramp between `min_color_temp` and "
     "`max_color_temp` around sunrise/sunset, approaching `max_color_temp` between "
-    "the ramps (uses `color_temp_mode_time_dark` and `color_temp_mode_time_light`). 🌡️"
+    "the ramps (uses `color_temp_mode_time_dark` and `color_temp_mode_time_light`); "
+    "`sunset` holds `max_color_temp` until 30 minutes after the astronomical sunset, "
+    "ramps linearly to `min_color_temp` by 23:00 (taking at least 2 hours), and "
+    "ramps back up around sunrise like `linear`. 🌡️"
 )
 CONF_COLOR_TEMP_MODE_TIME_DARK, DEFAULT_COLOR_TEMP_MODE_TIME_DARK = (
     "color_temp_mode_time_dark",
@@ -517,7 +520,7 @@ VALIDATION_TUPLES: list[tuple[str, Any, Any]] = [
         DEFAULT_COLOR_TEMP_MODE,
         selector.SelectSelector(  # type: ignore[arg-type]
             selector.SelectSelectorConfig(
-                options=["default", "linear", "tanh"],
+                options=["default", "linear", "tanh", "sunset"],
                 multiple=False,
                 mode=selector.SelectSelectorMode.DROPDOWN,
             ),
