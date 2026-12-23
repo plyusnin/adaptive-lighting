@@ -723,8 +723,8 @@ def test_color_temp_mode_sunset_ramps_from_real_sunset_until_23():
     assert _ct(settings, end + dt.timedelta(hours=2)) == 2700
 
 
-def test_color_temp_mode_sunset_keeps_brightness_sleep_and_intensity():
-    """Only the adaptive color changes; brightness keeps the virtual sunset."""
+def test_color_temp_mode_sunset_keeps_evening_brightness_sleep_and_intensity():
+    """The evening brightness keeps the virtual sunset; sleep is unchanged."""
     settings = _sunset_settings()
     default = dataclasses.replace(settings, color_temp_mode="default")
     day = _local(settings, 2026, 12, 23)
@@ -732,7 +732,8 @@ def test_color_temp_mode_sunset_keeps_brightness_sleep_and_intensity():
         when = day + dt.timedelta(minutes=minutes)
         ours = settings.brightness_and_color(when, is_sleep=False)
         theirs = default.brightness_and_color(when, is_sleep=False)
-        assert ours["brightness_pct"] == theirs["brightness_pct"]
+        if settings.sun.closest_event(when)[0] == SunEvent.SUNSET:
+            assert ours["brightness_pct"] == theirs["brightness_pct"]
         assert ours["sun_position"] == theirs["sun_position"]
         assert settings.brightness_and_color(
             when,
@@ -811,7 +812,13 @@ def test_color_temp_mode_sunset_polar_fallback_has_no_jumps(date, polar_night):
     )
     with pytest.raises(ValueError):
         astral.sun.sunset(settings.astral_observer, date)
-    values = _assert_continuous(settings, _local(settings, *date.timetuple()[:3]), 72)
+    start = _local(settings, *date.timetuple()[:3])
+    values = _assert_continuous(settings, start, 72, max_step=130)
+    brightness = [
+        _brightness(settings, start.astimezone(dt.UTC) + dt.timedelta(minutes=minute))
+        for minute in range(72 * 60)
+    ]
+    assert max(abs(b - a) for a, b in zip(brightness, brightness[1:], strict=False)) <= 7
     if polar_night:
         assert min(values) == 2700
         assert max(values) > 4600
@@ -831,22 +838,114 @@ def test_color_temp_mode_sunset_ends_at_local_23_on_dst_days(date):
     assert _ct(settings, start + (end - start) / 2) == 4600
     assert _ct(settings, end - dt.timedelta(minutes=5)) > 2700
     assert _ct(settings, end) == 2700
-    _assert_continuous(settings, _local(settings, *date.timetuple()[:3]), 36)
+    _assert_continuous(
+        settings,
+        _local(settings, *date.timetuple()[:3]),
+        36,
+        max_step=130,
+    )
 
 
-def test_color_temp_mode_sunset_morning_follows_the_sunrise_settings():
-    """The morning ramp uses the virtual sunrise and the color ramp durations."""
+def test_color_temp_mode_sunset_morning_ramps_15_minutes_around_sunrise():
+    """The morning ramp spans 15 minutes either side of the adjusted sunrise.
+
+    `min_sunrise_time` moves it, and the `color_temp_mode_time_*` durations
+    are ignored.
+    """
     settings = _sunset_settings(
-        sunrise_time=dt.time(7),
-        color_temp_mode_time_dark=dt.timedelta(hours=1),
+        min_sunrise_time=dt.time(6, 30),
+        color_temp_mode_time_dark=dt.timedelta(hours=6),
         color_temp_mode_time_light=dt.timedelta(hours=1),
     )
-    assert _ct(settings, _local(settings, 2026, 12, 24, 5, 59)) == 2700
-    assert _ct(settings, _local(settings, 2026, 12, 24, 6)) == 2700
-    assert _ct(settings, _local(settings, 2026, 12, 24, 7)) == 4600
-    assert _ct(settings, _local(settings, 2026, 12, 24, 8)) == 6500
-    assert _ct(settings, _local(settings, 2026, 12, 24, 13)) == 6500
-    _assert_continuous(settings, _local(settings, 2026, 12, 23), 48)
+    real = astral.sun.sunrise(settings.astral_observer, dt.date(2026, 6, 22))
+    assert real < _local(settings, 2026, 6, 22, 6)  # min_sunrise_time applies
+    assert _ct(settings, _local(settings, 2026, 6, 22, 6, 14)) == 2700
+    assert _ct(settings, _local(settings, 2026, 6, 22, 6, 15)) == 2700
+    assert _ct(settings, _local(settings, 2026, 6, 22, 6, 30)) == 4600
+    assert _ct(settings, _local(settings, 2026, 6, 22, 6, 45)) == 6500
+    assert _ct(settings, _local(settings, 2026, 6, 22, 13)) == 6500
+    _assert_continuous(settings, _local(settings, 2026, 6, 21), 48, max_step=130)
+
+    # In winter the later astronomical sunrise wins over `min_sunrise_time`.
+    sunrise = astral.sun.sunrise(settings.astral_observer, dt.date(2026, 12, 24))
+    quarter = dt.timedelta(minutes=15)
+    assert _ct(settings, sunrise - quarter) == 2700
+    assert _ct(settings, sunrise) == 4600
+    assert _ct(settings, sunrise + quarter) == 6500
+
+
+def _user_sunset_settings(brightness_mode="tanh"):
+    """Sunset mode with 6-hour dark brightness ramps and 06:30/21:00 limits."""
+    settings = _sunset_settings(
+        brightness_mode=brightness_mode,
+        brightness_mode_time_dark=dt.timedelta(seconds=21600),
+        brightness_mode_time_light=dt.timedelta(seconds=900),
+        min_sunrise_time=dt.time(6, 30),
+    )
+    return dataclasses.replace(settings, min_sunset_time=dt.time(21))
+
+
+def _brightness(settings, when):
+    return settings.brightness_pct(when, is_sleep=False)
+
+
+@pytest.mark.parametrize("brightness_mode", ["default", "linear", "tanh"])
+def test_color_temp_mode_sunset_morning_brightness_ramps_around_sunrise(
+    brightness_mode,
+):
+    """Brightness does not rise before 15 minutes ahead of the adjusted sunrise."""
+    settings = _user_sunset_settings(brightness_mode)
+    start = _local(settings, 2026, 6, 22, 0)
+    night = [
+        _brightness(settings, start + dt.timedelta(minutes=minute))
+        for minute in range(6 * 60 + 15 + 1)
+    ]
+    assert all(b <= a for a, b in zip(night, night[1:], strict=False))
+    assert night[-1] < 2  # 06:15, at most the dark tail of the evening ramp
+    assert _brightness(settings, _local(settings, 2026, 6, 22, 6, 30)) == 50.5
+    assert _brightness(settings, _local(settings, 2026, 6, 22, 6, 45)) == 100
+    assert _brightness(settings, _local(settings, 2026, 6, 22, 12)) == 100
+    # Sleep mode is untouched.
+    assert settings.brightness_pct(start, is_sleep=True) == settings.sleep_brightness
+
+
+@pytest.mark.parametrize("brightness_mode", ["default", "linear", "tanh"])
+@pytest.mark.parametrize("date", [dt.date(2026, 6, 21), dt.date(2026, 12, 23)])
+def test_color_temp_mode_sunset_keeps_evening_brightness_without_jumps(
+    brightness_mode,
+    date,
+):
+    """From solar noon to midnight brightness follows `brightness_mode` as before.
+
+    It also continues past midnight, where the nearest event switches to the
+    sunrise, until the morning ramp is brighter, so it never jumps.
+    """
+    settings = _user_sunset_settings(brightness_mode)
+    other = dataclasses.replace(settings, color_temp_mode="default")
+    start = _local(settings, *date.timetuple()[:3]).astimezone(dt.UTC)
+    values = []
+    for minute in range(48 * 60):
+        when = start + dt.timedelta(minutes=minute)
+        values.append(_brightness(settings, when))
+        if settings.sun.closest_event(when)[0] == SunEvent.SUNSET:
+            assert values[-1] == _brightness(other, when)
+    steps = [abs(b - a) for a, b in zip(values, values[1:], strict=False)]
+    assert max(steps) <= 3.5
+    midnight = settings.sun.noon_and_midnight(date)[1]
+    second = dt.timedelta(seconds=1)
+    assert _brightness(settings, midnight - second) == pytest.approx(
+        _brightness(settings, midnight + second),
+        abs=0.01,
+    )
+    if date.month == 12:
+        # min_sunset_time 21:00 delays the evening ramp.
+        evening = _local(settings, 2026, 12, 23, 20, 30)
+        if brightness_mode == "tanh":
+            # tanh only approaches 100 asymptotically; the unclamped ramp is dimmer.
+            unclamped = dataclasses.replace(settings, min_sunset_time=None)
+            assert _brightness(unclamped, evening) < _brightness(settings, evening)
+        else:
+            assert _brightness(settings, evening) == 100
 
 
 def test_color_temp_mode_sunset_is_selectable():

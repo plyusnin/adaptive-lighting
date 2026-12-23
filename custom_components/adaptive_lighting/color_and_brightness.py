@@ -47,6 +47,9 @@ _POLAR_SUN_EVENT_EPSILON = timedelta(seconds=1)
 _SUNSET_RAMP_DELAY = timedelta(minutes=30)
 _SUNSET_RAMP_END = datetime.time(23)
 _SUNSET_RAMP_MIN_DURATION = timedelta(hours=2)
+# In the morning it ramps color temperature and brightness linearly this long
+# before and after the adjusted sunrise.
+_SUNSET_MODE_SUNRISE_RAMP = timedelta(minutes=15)
 
 utcnow: partial[datetime.datetime] = partial(datetime.datetime.now, UTC)
 utcnow.__doc__ = "Get now in UTC time."
@@ -275,6 +278,11 @@ class SunEvents:
         events, i_now = self._events_and_index(dt)
         return events[i_now - 1 : i_now + 1]
 
+    def previous_event(self, dt: datetime.datetime, event: SunEvent) -> float:
+        """Get the timestamp of the last `event` at or before 'dt'."""
+        events, i_now = self._events_and_index(dt)
+        return next(ts for name, ts in reversed(events[:i_now]) if name == event)
+
     def horizon_events(
         self,
         dt: datetime.datetime,
@@ -501,10 +509,11 @@ class SunLightSettings:
     def _color_temp_sunset(self, dt: datetime.datetime) -> float:
         """Cool down after the real sunset and warm up again around sunrise.
 
-        The morning ramps are linear around the adjusted sunrise and use the
-        `color_temp_mode_time_*` durations. Where ramps overlap (polar days), the
-        evening only cools what the previous morning reached, and the next
-        morning takes over once it is cooler, so there is no jump.
+        The morning ramps are linear, 15 minutes either side of the adjusted
+        sunrise, and ignore the `color_temp_mode_time_*` durations. Where ramps
+        overlap (short nights, polar days), the evening only cools what the
+        previous morning reached, and the next morning takes over once it is
+        cooler, so there is no jump.
         """
         now = dt.timestamp()
         local_date = dt.astimezone(self.timezone).date()
@@ -524,12 +533,8 @@ class SunLightSettings:
         )
 
         def morning(sunrise: float) -> float:
-            return self._sun_event_ramp(
-                SunEvent.SUNRISE,
+            return self._sunrise_ramp(
                 now - sunrise,
-                "linear",
-                self.color_temp_mode_time_dark.total_seconds(),
-                self.color_temp_mode_time_light.total_seconds(),
                 self.min_color_temp,
                 self.max_color_temp,
             )
@@ -540,11 +545,56 @@ class SunLightSettings:
         cooled = min(morning(previous), evening, key=coolness)
         return max(cooled, morning(following), key=coolness)
 
+    @classmethod
+    def _sunrise_ramp(cls, x: float, y_min: float, y_max: float) -> float:
+        """Evaluate the `color_temp_mode: sunset` morning ramp at `x` seconds."""
+        quarter = _SUNSET_MODE_SUNRISE_RAMP.total_seconds()
+        return cls._sun_event_ramp(
+            SunEvent.SUNRISE,
+            x,
+            "linear",
+            quarter,
+            quarter,
+            y_min,
+            y_max,
+        )
+
+    def _brightness_pct_sunrise(self, dt: datetime.datetime, sunrise: float) -> float:
+        """Brightness of `color_temp_mode: sunset` from midnight to solar noon.
+
+        Instead of mirroring the evening ramp up towards the sunrise, the
+        evening ramp continues (`default` has reached `min_brightness` at
+        midnight), and the brighter of it and the linear ramp around the
+        adjusted sunrise wins, so short nights do not jump.
+        """
+        now = dt.timestamp()
+        evening: float = self.min_brightness
+        if self.brightness_mode in ("linear", "tanh"):
+            evening = self._sun_event_ramp(
+                SunEvent.SUNSET,
+                now - self.sun.previous_event(dt, SunEvent.SUNSET),
+                self.brightness_mode,
+                self.brightness_mode_time_dark.total_seconds(),
+                self.brightness_mode_time_light.total_seconds(),
+                self.min_brightness,
+                self.max_brightness,
+            )
+        morning = self._sunrise_ramp(
+            now - sunrise,
+            self.min_brightness,
+            self.max_brightness,
+        )
+        return max(evening, morning, key=lambda pct: abs(pct - self.min_brightness))
+
     def brightness_pct(self, dt: datetime.datetime, is_sleep: bool) -> float | None:
         """Calculate the brightness in %."""
         if is_sleep:
             return self.sleep_brightness
         assert self.brightness_mode in ("default", "linear", "tanh")
+        if self.color_temp_mode == "sunset":
+            event, ts_event = self.sun.closest_event(dt)
+            if event == SunEvent.SUNRISE:
+                return self._brightness_pct_sunrise(dt, ts_event)
         if self.brightness_mode == "default":
             return self._brightness_pct_default(dt)
         if self.brightness_mode in ("linear", "tanh"):

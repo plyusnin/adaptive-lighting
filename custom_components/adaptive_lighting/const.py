@@ -244,7 +244,8 @@ DOCS[CONF_COLOR_TEMP_MODE] = (
     "the ramps (uses `color_temp_mode_time_dark` and `color_temp_mode_time_light`); "
     "`sunset` holds `max_color_temp` until 30 minutes after the astronomical sunset, "
     "ramps linearly to `min_color_temp` by 23:00 (taking at least 2 hours), and "
-    "ramps back up around sunrise like `linear`. 🌡️"
+    "ramps color temperature and brightness linearly back up from 15 minutes before "
+    "to 15 minutes after the adjusted sunrise. 🌡️"
 )
 CONF_COLOR_TEMP_MODE_TIME_DARK, DEFAULT_COLOR_TEMP_MODE_TIME_DARK = (
     "color_temp_mode_time_dark",
