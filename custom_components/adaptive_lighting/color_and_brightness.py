@@ -526,10 +526,11 @@ class SunLightSettings:
         sunrises = [self.sun.sunrise(day).timestamp() for day in days]
         previous = max(ts for ts in sunrises if ts <= start)
         following = min(ts for ts in sunrises if ts > start)
-        evening = clamp(
-            lerp(now, start, end, self.max_color_temp, self.min_color_temp),
-            self.min_color_temp,
-            self.max_color_temp,
+        # Quadratic in the remaining fraction: steep after sunset, flat near the end.
+        remaining = clamp((end - now) / (end - start), 0.0, 1.0)
+        evening = (
+            self.min_color_temp
+            + (self.max_color_temp - self.min_color_temp) * remaining**2
         )
 
         def morning(sunrise: float) -> float:

@@ -709,8 +709,13 @@ def _local(settings, *args):
     return dt.datetime(*args, tzinfo=settings.timezone)
 
 
+def _evening_ct(t):
+    """Quadratic ease-out of the evening ramp, before rounding to 5 K."""
+    return 2700 + (6500 - 2700) * (1 - t) ** 2
+
+
 def test_color_temp_mode_sunset_ramps_from_real_sunset_until_23():
-    """Max Kelvin until the astronomical sunset + 30 min, then linear to min at 23:00."""
+    """Max Kelvin until astronomical sunset + 30 min, then eases out to min at 23:00."""
     settings = _sunset_settings()
     sunset = astral.sun.sunset(settings.astral_observer, dt.date(2026, 12, 23))
     start = sunset + dt.timedelta(minutes=30)
@@ -718,7 +723,16 @@ def test_color_temp_mode_sunset_ramps_from_real_sunset_until_23():
     assert start < _local(settings, 2026, 12, 23, 17)  # virtual sunset is ignored
     assert _ct(settings, start - dt.timedelta(minutes=1)) == 6500
     assert _ct(settings, start) == 6500
-    assert _ct(settings, start + (end - start) / 2) == 4600
+    # Quarter points land on 4837.5 K and 2937.5 K, so allow either rounding.
+    assert _ct(settings, start + (end - start) / 4) == pytest.approx(
+        _evening_ct(0.25),
+        abs=5,
+    )
+    assert _ct(settings, start + (end - start) / 2) == 3650
+    assert _ct(settings, start + (end - start) * 3 / 4) == pytest.approx(
+        _evening_ct(0.75),
+        abs=5,
+    )
     assert _ct(settings, end) == 2700
     assert _ct(settings, end + dt.timedelta(hours=2)) == 2700
 
@@ -766,7 +780,15 @@ def test_color_temp_mode_sunset_late_sunset_ramps_past_midnight():
     end = start + dt.timedelta(hours=2)
     assert end.astimezone(settings.timezone).date() == dt.date(2026, 7, 21)
     assert _ct(settings, start) == 6500
-    assert _ct(settings, start + dt.timedelta(hours=1)) == 4600  # after midnight
+    assert _ct(settings, start + dt.timedelta(minutes=30)) == pytest.approx(
+        _evening_ct(0.25),
+        abs=5,
+    )
+    assert _ct(settings, start + dt.timedelta(hours=1)) == 3650  # after midnight
+    assert _ct(settings, start + dt.timedelta(minutes=90)) == pytest.approx(
+        _evening_ct(0.75),
+        abs=5,
+    )
     assert _ct(settings, end) == 2700
     assert _ct(settings, end + dt.timedelta(hours=1)) == 2700  # before sunrise
 
@@ -781,7 +803,7 @@ def test_color_temp_mode_sunset_after_midnight_belongs_to_the_evening():
     sunset = next(s for s in sunsets if s.astimezone(settings.timezone).hour == 0)
     start = sunset + dt.timedelta(minutes=30)
     assert _ct(settings, start) == 6500
-    assert _ct(settings, start + dt.timedelta(hours=1)) == 4600
+    assert _ct(settings, start + dt.timedelta(hours=1)) == 3650
     assert _ct(settings, start + dt.timedelta(hours=2)) == 2700
 
 
@@ -835,8 +857,9 @@ def test_color_temp_mode_sunset_ends_at_local_23_on_dst_days(date):
     start = sunset + dt.timedelta(minutes=30)
     end = _local(settings, date.year, date.month, date.day, 23)
     assert _ct(settings, start) == 6500
-    assert _ct(settings, start + (end - start) / 2) == 4600
-    assert _ct(settings, end - dt.timedelta(minutes=5)) > 2700
+    assert _ct(settings, start + (end - start) / 2) == 3650
+    # The ease-out flattens near the end, so check further out than 5 minutes.
+    assert _ct(settings, end - dt.timedelta(minutes=15)) > 2700
     assert _ct(settings, end) == 2700
     _assert_continuous(
         settings,
